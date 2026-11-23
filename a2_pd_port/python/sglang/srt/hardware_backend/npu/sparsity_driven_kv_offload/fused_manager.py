@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, List, Optional, Union
 
 import torch
@@ -51,17 +52,28 @@ class ShmSplitKVPool:
         self.buffers = [[], []]
         self.dev_ptrs = [[], []]
         self._device_pointers = {}
+        self._allocations = []
         for component, width in enumerate(widths):
             for layer in range(layers):
-                tensor, _, pointer = create_shm_tensor(
-                    shape=(*shape[:-1], width),
-                    dtype=dtype,
+                tensor_shape = (*shape[:-1], width)
+                size = dtype.itemsize
+                for dim in tensor_shape:
+                    size *= dim
+                alignment = 2 * 1024 * 1024
+                reserved = (size + alignment - 1) // alignment * alignment
+                raw, host_base, device_base = create_shm_tensor(
+                    shape=(reserved + alignment,),
+                    dtype=torch.uint8,
                     device_id=device_id,
                     name=f"{name}_component_{component}_layer_{layer}",
                 )
+                offset = (-host_base) % alignment
+                tensor = raw[offset : offset + size].view(dtype).view(tensor_shape)
+                pointer = device_base + offset
+                self._allocations.append(raw)
                 self.buffers[component].append(tensor)
                 self.dev_ptrs[component].append(pointer)
-                self._device_pointers[tensor.untyped_storage().data_ptr()] = pointer
+                self._device_pointers[tensor.untyped_storage().data_ptr()] = device_base
 
     def publish(self):
         pass
@@ -228,79 +240,31 @@ class FusedSparseKVCacheManager:
                 name=f"host_kv_pool_{id(paged_kv_cache)}_rank_{device_id}",
             )
             self.dev_ptr_list, self.rope_dev_ptr_list = self.host_pool.dev_ptrs
-        logger.warning(
-            "[ENTER_A2PD] flag=%r mode=%s pool=%s",
-            __import__("os").environ.get("HISPARSE_A2_PD"),
-            get_disagg().disaggregation_mode,
-            type(self.host_pool).__name__,
-        )
         if _a2_pd and get_disagg().disaggregation_mode == "decode":
-            # A2: expose the kernel shm pool to memfabric and let it resolve the
-            # PCIe-TH device mapping (RegisterMemory reuses the allocator's DVA).
-            import os as _os
+            from memfabric_hybrid import offload
 
-            from memfabric_hybrid import offload as _off
-
-            ShmSplitKVPool.supports_pd_export = True
             self.host_pool.supports_pd_export = True
-            try:
-                # No offload pool is needed on A2: register_dva writes straight to
-                # the memfabric VA manager that the PD transfer engine already
-                # initialised in this process.
-                _mapped = []
-                for _ci, _comp in enumerate(self.host_pool.buffers):
-                    _devs = []
-                    for _li, _buf in enumerate(_comp):
-                        _bytes = _buf.numel() * _buf.element_size()
-                        _kernel_dva = int(self.host_pool.dev_ptrs[_ci][_li])
-                        try:
-                            _off.register_dva(_buf.data_ptr(), _bytes, _kernel_dva)
-                        except Exception as _exc:
-                            logger.warning(f"[MFREG] register_dva failed: {_exc}")
-                        _devs.append(_kernel_dva)
-                    _mapped.append(_devs)
-                self.dev_ptr_list, self.rope_dev_ptr_list = _mapped[0], _mapped[1]
-                logger.info(
-                    "[MFREG] host=0x%x dev=0x%x mapped=%s",
-                    self.host_pool.buffers[0][0].data_ptr(),
-                    self.dev_ptr_list[0],
-                    self.dev_ptr_list[0] != self.host_pool.buffers[0][0].data_ptr(),
-                )
-            except Exception as _exc:
-                logger.warning(f"[MFREG] memfabric registration failed: {_exc}")
-            # Prefer the DVA that memfabric recorded when the PD engine registered
-            # this host pool (PR #1723: TransferEngine.get_dva).
-            try:
-                from sglang.srt.disaggregation.ascend.transfer_engine import (
-                    DVA_REGISTRY,
-                )
-
-                if DVA_REGISTRY:
-                    _mapped = [
-                        [
-                            int(DVA_REGISTRY.get(int(_b.data_ptr()), int(_b.data_ptr())))
-                            for _b in _comp
-                        ]
-                        for _comp in self.host_pool.buffers
-                    ]
-                    self.dev_ptr_list = _mapped[0]
-                    self.rope_dev_ptr_list = _mapped[1]
-                    logger.info(
-                        "[DEVMAP] registry host=0x%x dev=0x%x mapped=%s entries=%d",
-                        self.host_pool.buffers[0][0].data_ptr(),
-                        self.dev_ptr_list[0],
-                        self.dev_ptr_list[0] != self.host_pool.buffers[0][0].data_ptr(),
-                        len(DVA_REGISTRY),
+            alignment = 2 * 1024 * 1024
+            for component, buffers in enumerate(self.host_pool.buffers):
+                for layer_index, buffer in enumerate(buffers):
+                    registered_bytes = (
+                        (buffer.nbytes + alignment - 1) // alignment * alignment
                     )
-            except Exception as _exc:
-                logger.warning(f"[DEVMAP] registry lookup failed: {_exc}")
+                    device_pointer = self.host_pool.dev_ptrs[component][layer_index]
+                    ret = offload.register_dva(
+                        buffer.data_ptr(), registered_bytes, device_pointer
+                    )
+                    if ret != 0:
+                        raise RuntimeError(
+                            "Failed to bind HiSparse allocator DVA: "
+                            f"component={component} layer={layer_index} ret={ret}"
+                        )
+            logger.info(
+                "A2 PD registered aligned kernel SHM: layers=%d components=%d",
+                self.layer_num,
+                len(self.host_pool.buffers),
+            )
         self.host_k_buffer, self.host_v_buffer = self.host_pool.buffers
-        # A2 PD: memfabric refuses to register DRAM (socType=1), so PD keeps
-        # targeting the device KV pool and the fused kernels read a kernel shm
-        # pool that is filled lazily from the device KV rows.
-        self._mirror_pool = None
-        self._mirrored_rows = set()
-        self._pd_device_source = None
         logger.info(
             "Sparse KV host buffers: layout=split, CKV=%s, KPE=%s, pool=%s",
             tuple(self.host_k_buffer[0].shape),
@@ -454,26 +418,21 @@ class FusedSparseKVCacheManager:
         rope_cache = self.device_rope_buffer[layer_idx].view(
             -1, 128, self.head_num, self.qk_rope_head_dim
         )
-        if self._mirror_pool is not None and self._pd_device_source is not None:
-            try:
-                _k_dev, _r_dev = self._pd_device_source.get_kv_buffer(layer.layer_id)
-                for _b in range(batch):
-                    _slot = int(plan.request_safe_slots[_b].item())
-                    _key = (layer_idx, _slot)
-                    if _key in self._mirrored_rows:
-                        continue
-                    _seq = int(actual_seq_lengths_kv[_b].item())
-                    if _seq <= 0:
-                        continue
-                    _rows = self.req_to_token_pool.req_to_token[_slot, :_seq].long()
-                    _dev_rows = _rows.to(_k_dev.device)
-                    _mi_k = self.host_k_buffer[layer_idx].reshape(-1, self.kv_lora_rank)
-                    _mi_r = self.host_v_buffer[layer_idx].reshape(-1, self.qk_rope_head_dim)
-                    _mi_k[_rows] = _k_dev.reshape(-1, self.kv_lora_rank)[_dev_rows].float().cpu()
-                    _mi_r[_rows] = _r_dev.reshape(-1, self.qk_rope_head_dim)[_dev_rows].float().cpu()
-                    self._mirrored_rows.add(_key)
-            except Exception as _exc:
-                print(f"[MIRROR] device copy failed: {_exc}", flush=True)
+        if (
+            os.environ.get("HISPARSE_VALIDATE_TRACE") == "1"
+            and layer_idx == 0
+            and not getattr(self, "_validated_sparse_trace", False)
+            and positions.numel() > 0
+            and int(positions.max().item()) >= 2048
+        ):
+            logger.info(
+                "[HISPARSE_VALIDATE] query_positions=%s cache_capacity=%d topk_misses=%s miss_counts=%s",
+                positions.tolist(),
+                self.device_cache_size,
+                plan.topk_misses.tolist(),
+                plan.miss_counts.tolist(),
+            )
+            self._validated_sparse_trace = True
         fused_scatter_copy_sparse_flash_attention(
             query=query_nope.contiguous(),
             query_rope=query_rope.contiguous(),

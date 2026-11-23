@@ -1,50 +1,16 @@
-# A2 (Ascend 910B) PD-disaggregation / hisparse port
+# A2 HiSparse PD adaptation
 
-Port of the A2 fixes developed on top of the internal tree
-`sglang 0.5.20.dev765+g9c8d4641f`.  The files under `python/` are drop-in
-replacements for the same paths in that tree.
+Validated base: `0ea5775c1f2a0a19f5ed4985a494836d56063f21` from McZyWu/sgl-sglang.
+The python files replace paths in that base, not this repository root. Apply a2-hisparse-pd.patch with git apply to a clean checkout of that base.
 
-Do **not** copy them into an older sglang release: the surrounding APIs
-(`fused_manager`, `memfabric_pool`, `DVA_REGISTRY`) exist only in the
-internal hisparse tree.
+Changes: 2 MiB aligned kernel shared host KV; allocator DVA registration with MemFabric; fail-fast transfer registration; allocator-consistent host capacity; single-node PD bootstrap address fix; optional canonical full-KV ordering; deployment bootstrap/environment settings.
 
-## What each change is for
+Requires corresponding MemFabric A2 DVA changes and compatible sgl-kernel-npu. Validated on two Ascend 910B3 nodes, CANN 9.1.0, full 78-layer GLM-5.2 W4A8, TP8/EP8/DP1, P sparse off and D sparse on. Token comparisons used PyTorch/HCCL deterministic mode and SGLANG_NPU_DSA_CANONICAL_FULL_KV_ORDER=1.
 
-### 1. `python/sglang/srt/disaggregation/ascend/transfer_engine.py`
-* adds a module-level `DVA_REGISTRY`;
-* after a successful `batch_register_memory`, queries
-  `TransferEngine.get_dva(ptr, len)` (memfabric PR #1723) for every block and
-  records `hva -> dva`;
-* logs `[XDVA] entries=...`.
+Cross-node KV write/NPU readback passed. Latest 16K-pool test matched 7 requests / 224 tokens. Earlier broader PD suite matched 11/12 cases, with one long-decode first-token difference. This is not comprehensive accuracy certification.
 
-Why: on A2 the device address of a registered host block can only be obtained
-from memfabric after registration; the fused attention kernels need it.
+16K pool: sparse mode used slightly more process memory and was 5-8% slower in the small sample. 32K pool: sparse served 16K/28K inputs; non-sparse D failed HCCL memory allocation during warmup, so no performance comparison is available.
 
-### 2. `.../sparsity_driven_kv_offload/memfabric_pool.py`
-* allocates the pool through `offload.malloc(...)` (a pool allocation, not an
-  ACL-pinned `empty`), so memfabric can hand out a device address;
-* stores `self.dev_ptrs` from `offload.get_dva(tensor.data_ptr())`;
-* gives every rank the same `config.alloc_size`;
-* logs `[POOLDBG]`.
+Use checkpoint chat templates for instruction requests. Raw /generate text may repeat prompts; chat with enable_thinking=false returned normal answers. Default thinking can exhaust short output limits.
 
-### 3. `.../sparsity_driven_kv_offload/fused_manager.py`
-* decode on A2 uses `ShmSplitKVPool` (kernel shm, readable by AIV/MTE);
-* registers the allocator DVA with memfabric through
-  `offload.register_dva(ptr, size, dva)` and fills `dev_ptr_list` from it;
-* prefers `DVA_REGISTRY` when the PD engine already registered the pool;
-* `_a2_pd` is inferred from `ASCEND_MF_TRANSFER_PROTOCOL=device_rdma` as well
-  as `HISPARSE_A2_PD=1`;
-* logs `[ENTER_A2PD]`, `[MFREG]`, `[DEVMAP]`.
-
-### 4. `.../sparsity_driven_kv_offload/fused_budget.py`
-* optional `HISPARSE_HOST_TOKENS` clamp on `host_token_capacity`.
-  Default `0` = disabled.  Needed when the host KV pool would otherwise be
-  sized from the device KV pages (on GLM-5.2 that is ~375 GB/rank, which the
-  host shm allocator cannot reserve).
-
-## Removed on purpose
-
-* `distributed/bootstrap.py` `_a2_force_gloo_ifname()` - did not fix the
-  multi-node Gloo rendezvous, dropped.
-* `environ.py` `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=False` - only needed
-  for the layer-truncated test model, dropped.
+Runtime logs, models, backups and credentials are excluded.

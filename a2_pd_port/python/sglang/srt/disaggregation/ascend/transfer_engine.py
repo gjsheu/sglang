@@ -118,7 +118,7 @@ class AscendTransferEngine(MooncakeTransferEngine):
                 f"sample={[hex(k) + '->' + hex(v) for k, v in list(DVA_REGISTRY.items())[:2]]}"
             )
         if ret_value != 0:
-            logger.info(f"Ascend memory registration for ptr {ptrs} failed.")
+            raise RuntimeError(f"Ascend memory registration failed: ret={ret_value} ptrs={ptrs} lengths={lengths} error={_err}")
 
     @staticmethod
     def _get_transfer_protocol() -> str:

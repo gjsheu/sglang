@@ -1,0 +1,437 @@
+diff --git a/python/sglang/srt/disaggregation/ascend/transfer_engine.py b/python/sglang/srt/disaggregation/ascend/transfer_engine.py
+index eb2b46e3..7bb17a85 100644
+--- a/python/sglang/srt/disaggregation/ascend/transfer_engine.py
++++ b/python/sglang/srt/disaggregation/ascend/transfer_engine.py
+@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
+ _DEFAULT_PROTOCOL = "sdma"
+ 
+ 
++DVA_REGISTRY = {}
++
++
+ class AscendTransferEngine(MooncakeTransferEngine):
+     def __init__(
+         self,
+@@ -86,11 +89,36 @@ class AscendTransferEngine(MooncakeTransferEngine):
+     def batch_register(self, ptrs: List[int], lengths: List[int]):
+         try:
+             ret_value = self.engine.batch_register_memory(ptrs, lengths)
+-        except Exception:
++        except Exception as exc:
+             # Mark register as failed
++            logger.info(f"[XREG] batch_register_memory raised: {exc}")
+             ret_value = -1
++        _err = ""
++        try:
++            import memfabric_hybrid as _mf
++
++            _err = _mf.get_and_clear_last_err_msg()
++        except Exception as _e:
++            _err = f"<no mf err: {_e}>"
++        logger.info(
++            f"[XREG] batch_register_memory ret={ret_value} n={len(ptrs)} "
++            f"first_len={lengths[0] if lengths else 0} mf_err={_err!r}"
++        )
++        if ret_value == 0:
++            for _ptr, _len in zip(ptrs, lengths):
++                try:
++                    _dva = self.engine.get_dva(int(_ptr), int(_len))
++                except Exception as _exc:
++                    logger.info(f"[XDVA] get_dva failed for 0x{int(_ptr):x}: {_exc}")
++                    continue
++                if _dva:
++                    DVA_REGISTRY[int(_ptr)] = int(_dva)
++            logger.info(
++                f"[XDVA] entries={len(DVA_REGISTRY)} "
++                f"sample={[hex(k) + '->' + hex(v) for k, v in list(DVA_REGISTRY.items())[:2]]}"
++            )
+         if ret_value != 0:
+-            logger.debug(f"Ascend memory registration for ptr {ptrs} failed.")
++            raise RuntimeError(f"Ascend memory registration failed: ret={ret_value} ptrs={ptrs} lengths={lengths} error={_err}")
+ 
+     @staticmethod
+     def _get_transfer_protocol() -> str:
+@@ -99,6 +127,12 @@ class AscendTransferEngine(MooncakeTransferEngine):
+ 
+     @staticmethod
+     def _resolve_trans_op_type(protocol: str):
++        # A2 rejects host RDMA (register dram not supported, socType=1) but
++        # memfabric also offers host transports that do not need an RDMA MR:
++        # HOST_TCP (1<<2) and HOST_URMA (1<<4).  Allow selecting them by name.
++        _EXTRA = {"host_tcp": 1 << 2, "host_urma": 1 << 4, "host_shm": 1 << 5}
++        if protocol in _EXTRA:
++            return TransferEngine.TransDataOpType(_EXTRA[protocol])
+         op_type = getattr(TransferEngine.TransDataOpType, protocol.upper(), None)
+         if op_type is None:
+             logger.warning(
+diff --git a/python/sglang/srt/disaggregation/common/conn.py b/python/sglang/srt/disaggregation/common/conn.py
+index f1979df5..bb3820a1 100644
+--- a/python/sglang/srt/disaggregation/common/conn.py
++++ b/python/sglang/srt/disaggregation/common/conn.py
+@@ -1626,7 +1626,7 @@ class CommonKVManager(BaseKVManager):
+ 
+     def register_to_bootstrap(self):
+         """Register prefill server info to bootstrap server via HTTP PUT."""
+-        if self.dist_init_addr:
++        if self.dist_init_addr and get_parallel().nnodes > 1:
+             # Multi-node case: bootstrap server's host is dist_init_addr
+             host = NetworkAddress.parse(self.dist_init_addr).resolved().host
+         else:
+diff --git a/python/sglang/srt/distributed/bootstrap.py b/python/sglang/srt/distributed/bootstrap.py
+index 65b0aed9..622f0ebc 100644
+--- a/python/sglang/srt/distributed/bootstrap.py
++++ b/python/sglang/srt/distributed/bootstrap.py
+@@ -228,11 +228,21 @@ def _resolve_backend(*, device: str) -> str:
+     return backend
+ 
+ 
++def _a2_force_gloo_ifname() -> None:
++    """A2 PD: multi-node Gloo must bind the business NIC, not loopback."""
++    import os as _os
++    ifname = _os.environ.get("SGLANG_GLOO_IFNAME", "")
++    if ifname:
++        _os.environ["GLOO_SOCKET_IFNAME"] = ifname
++        _os.environ["TP_SOCKET_IFNAME"] = ifname
++
++
+ def _resolve_dist_init_method(*, dist_port: int) -> str:
+     # Allow external orchestrators (e.g. trainpi) to override the distributed
+     # init method.  When set to "env://", torch uses MASTER_ADDR/MASTER_PORT
+     # env-vars and an externally-created TCPStore, completely avoiding port
+     # conflicts with intra-host collocation.
++    _a2_force_gloo_ifname()
+     dist_init_method_override = envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get()
+     if dist_init_method_override:
+         dist_init_method = dist_init_method_override
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 02498b10..5493a1c5 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -503,7 +503,7 @@ class Envs:
+     SGLANG_DEBUG_POISON_POOL = EnvBool(False)
+     SGLANG_DEBUG_REVERT_PR = EnvInt(0)
+     SGLANG_PHASE_CHECKER_DEBUG = EnvBool(False)
+-    SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK = EnvBool(True)
++    SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK = EnvBool(False)
+     # Scheduler state checks. BUSY runs the busy pool check (its value also sets
+     # the log verbosity). IDLE runs no check of its own: it picks whether a leak
+     # found by the idle pool checks or the KV page check raises or only warns.
+@@ -1223,6 +1223,7 @@ class Envs:
+     # Fuse grouped Kimi-K3 SiTU with valid-row MXFP8 quantization before GMM2.
+     # Set to 0 to restore the separate SiTU + npu_dynamic_mx_quant path.
+     SGLANG_NPU_MOE_SITU_MXFP8_FUSED = EnvBool(True)
++    SGLANG_NPU_DSA_CANONICAL_FULL_KV_ORDER = EnvBool(False)
+     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
+     # Per-request resident token capacity; 0 defaults to model TopK or auto-sizes
+     # from the manager HBM budget. Legacy uses LRU when C > K;
+diff --git a/python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload/fused_budget.py b/python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload/fused_budget.py
+index e43d3951..47cd291d 100644
+--- a/python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload/fused_budget.py
++++ b/python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload/fused_budget.py
+@@ -215,6 +215,14 @@ class BudgetPlan:
+         # get_index_k_buffer returns one layer: [pages, page_size, 1, head_dim].
+         # Its pages already include the native allocator's dummy page.
+         host_token_capacity = key.shape[0] * self.page_size
++        import os as _os
++        _cap = int(_os.environ.get("HISPARSE_HOST_TOKENS", "0"))
++        if _cap > 0 and host_token_capacity > _cap:
++            raise ValueError(
++                f"Host KV capacity {host_token_capacity} exceeds HISPARSE_HOST_TOKENS={_cap}. "
++                "Reduce --max-total-tokens, accounting for the allocator's dummy page, "
++                "or increase HISPARSE_HOST_TOKENS."
++            )
+         self.host_token_capacity = host_token_capacity
+         self.host_kv_spec = BufferSpec(
+             (1, self.host_token_capacity, 1, self.kv_cache_dim),
+diff --git a/python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload/fused_manager.py b/python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload/fused_manager.py
+index ac7b3f3e..185d2903 100644
+--- a/python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload/fused_manager.py
++++ b/python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload/fused_manager.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from typing import TYPE_CHECKING, List, Optional, Union
+ 
+ import torch
+@@ -40,23 +41,39 @@ class ShmSplitKVPool:
+     """Per-rank SHM storage with the same component copy contract as MF."""
+ 
+     rank = 0
++    # A2 cannot hand memfabric (hugetlb) pointers to the CopySFA AIV kernels:
++    # they fault with ACL 507035.  When HISPARSE_A2_PD=1 the pool is allocated
++    # through the kernel allocator (SysV shm + aclrtHostRegister, AIV-visible)
++    # and exported to the PD transfer engine by pointer, so the received KV
++    # lands in memory the kernels can read.
+     supports_pd_export = False
+ 
+     def __init__(self, *, shape, widths, layers, dtype, device_id, name):
+         self.buffers = [[], []]
+         self.dev_ptrs = [[], []]
+         self._device_pointers = {}
++        self._allocations = []
+         for component, width in enumerate(widths):
+             for layer in range(layers):
+-                tensor, _, pointer = create_shm_tensor(
+-                    shape=(*shape[:-1], width),
+-                    dtype=dtype,
++                tensor_shape = (*shape[:-1], width)
++                size = dtype.itemsize
++                for dim in tensor_shape:
++                    size *= dim
++                alignment = 2 * 1024 * 1024
++                reserved = (size + alignment - 1) // alignment * alignment
++                raw, host_base, device_base = create_shm_tensor(
++                    shape=(reserved + alignment,),
++                    dtype=torch.uint8,
+                     device_id=device_id,
+                     name=f"{name}_component_{component}_layer_{layer}",
+                 )
++                offset = (-host_base) % alignment
++                tensor = raw[offset : offset + size].view(dtype).view(tensor_shape)
++                pointer = device_base + offset
++                self._allocations.append(raw)
+                 self.buffers[component].append(tensor)
+                 self.dev_ptrs[component].append(pointer)
+-                self._device_pointers[tensor.untyped_storage().data_ptr()] = pointer
++                self._device_pointers[tensor.untyped_storage().data_ptr()] = device_base
+ 
+     def publish(self):
+         pass
+@@ -185,7 +202,11 @@ class FusedSparseKVCacheManager:
+         host_kv_shape = self.budget.host_kv_spec.shape
+         device_id = torch.npu.current_device()
+ 
+-        if get_disagg().disaggregation_mode == "decode":
++        _env = __import__("os").environ
++        # HISPARSE_A2_PD does not always survive into the scheduler subprocess, so
++        # also derive the A2 path from the transfer protocol that is in use.
++        _a2_pd = _env.get("HISPARSE_A2_PD") == "1" or _env.get("ASCEND_MF_TRANSFER_PROTOCOL") == "device_rdma"
++        if get_disagg().disaggregation_mode == "decode" and not _a2_pd:
+             from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.memfabric_pool import (
+                 MemFabricKVPool,
+             )
+@@ -198,13 +219,20 @@ class FusedSparseKVCacheManager:
+                 device=self.device,
+                 group=get_parallel().attn_tp_group,
+             )
+-            self.dev_ptr_list, self.rope_dev_ptr_list = (
+-                [x.data_ptr() for x in component]
+-                for component in self.host_pool.buffers
+-            )
++            _pool_devs = getattr(self.host_pool, "dev_ptrs", None)
++            if _pool_devs is None:
++                _pool_devs = [
++                    [x.data_ptr() for x in component]
++                    for component in self.host_pool.buffers
++                ]
++            self.dev_ptr_list, self.rope_dev_ptr_list = _pool_devs[0], _pool_devs[1]
+         else:
++            _tokens = 1
++            for _dim in host_kv_shape[:2]:
++                _tokens *= int(_dim)
++            _page_shape = (_tokens // 128, 128, host_kv_shape[2], int(host_kv_shape[-1]))
+             self.host_pool = ShmSplitKVPool(
+-                shape=host_kv_shape,
++                shape=_page_shape,
+                 widths=(self.kv_lora_rank, self.qk_rope_head_dim),
+                 layers=self.layer_num,
+                 dtype=self.store_dtype,
+@@ -212,6 +240,30 @@ class FusedSparseKVCacheManager:
+                 name=f"host_kv_pool_{id(paged_kv_cache)}_rank_{device_id}",
+             )
+             self.dev_ptr_list, self.rope_dev_ptr_list = self.host_pool.dev_ptrs
++        if _a2_pd and get_disagg().disaggregation_mode == "decode":
++            from memfabric_hybrid import offload
++
++            self.host_pool.supports_pd_export = True
++            alignment = 2 * 1024 * 1024
++            for component, buffers in enumerate(self.host_pool.buffers):
++                for layer_index, buffer in enumerate(buffers):
++                    registered_bytes = (
++                        (buffer.nbytes + alignment - 1) // alignment * alignment
++                    )
++                    device_pointer = self.host_pool.dev_ptrs[component][layer_index]
++                    ret = offload.register_dva(
++                        buffer.data_ptr(), registered_bytes, device_pointer
++                    )
++                    if ret != 0:
++                        raise RuntimeError(
++                            "Failed to bind HiSparse allocator DVA: "
++                            f"component={component} layer={layer_index} ret={ret}"
++                        )
++            logger.info(
++                "A2 PD registered aligned kernel SHM: layers=%d components=%d",
++                self.layer_num,
++                len(self.host_pool.buffers),
++            )
+         self.host_k_buffer, self.host_v_buffer = self.host_pool.buffers
+         logger.info(
+             "Sparse KV host buffers: layout=split, CKV=%s, KPE=%s, pool=%s",
+@@ -230,7 +282,21 @@ class FusedSparseKVCacheManager:
+                 or not t.is_contiguous()
+                 for t in component
+             ):
+-                raise ValueError("Sparse split host KV does not match its budget.")
++                _bad = [
++                    (
++                        tuple(t.shape),
++                        int(t.shape[0] * t.shape[1]) if t.ndim >= 2 else -1,
++                        tuple(t.shape[2:]),
++                        str(t.dtype),
++                        bool(t.is_contiguous()),
++                    )
++                    for t in component[:2]
++                ]
++                raise ValueError(
++                    "Sparse split host KV does not match its budget: "
++                    f"capacity={self.host_token_capacity} head_num={self.head_num} "
++                    f"dtype={self.store_dtype} width={width} samples={_bad}"
++                )
+         if (
+             sum(t.nbytes for component in self.host_pool.buffers for t in component)
+             != self.budget.host_kv_bytes
+@@ -352,6 +418,21 @@ class FusedSparseKVCacheManager:
+         rope_cache = self.device_rope_buffer[layer_idx].view(
+             -1, 128, self.head_num, self.qk_rope_head_dim
+         )
++        if (
++            os.environ.get("HISPARSE_VALIDATE_TRACE") == "1"
++            and layer_idx == 0
++            and not getattr(self, "_validated_sparse_trace", False)
++            and positions.numel() > 0
++            and int(positions.max().item()) >= 2048
++        ):
++            logger.info(
++                "[HISPARSE_VALIDATE] query_positions=%s cache_capacity=%d topk_misses=%s miss_counts=%s",
++                positions.tolist(),
++                self.device_cache_size,
++                plan.topk_misses.tolist(),
++                plan.miss_counts.tolist(),
++            )
++            self._validated_sparse_trace = True
+         fused_scatter_copy_sparse_flash_attention(
+             query=query_nope.contiguous(),
+             query_rope=query_rope.contiguous(),
+diff --git a/python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload/memfabric_pool.py b/python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload/memfabric_pool.py
+index 50bde940..1a585d5c 100644
+--- a/python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload/memfabric_pool.py
++++ b/python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload/memfabric_pool.py
+@@ -5,9 +5,13 @@ from __future__ import annotations
+ import ctypes
+ import socket
+ 
++import logging
+ import torch
+ 
+ 
++logger = logging.getLogger(__name__)
++
++
+ class MemFabricKVPool:
+     """Own the MF allocations; non-owner ranks only wrap broadcast GVAs.
+ 
+@@ -43,7 +47,10 @@ class MemFabricKVPool:
+         config = offload.OffloadConfig()
+         config.device_id = torch.npu.current_device()
+         config.reserve_size = reserved
+-        config.alloc_size = reserved if self.rank == 0 else 0
++        # A2: every rank needs its own device mapping of the shared DRAM pool,
++        # so the VA window must be declared on all ranks (rank0 still owns the
++        # allocation; others only import/map the same GVA).
++        config.alloc_size = reserved
+         config.world_size = self.group.world_size
+         config.rank_id = self.rank
+         config.scene = offload.Scene.SHARED
+@@ -59,11 +66,29 @@ class MemFabricKVPool:
+                 tensor = None
+                 if self.rank == 0:
+                     chunks = (size + self.alignment - 1) // self.alignment
+-                    raw = offload.empty(
+-                        [(chunks + 1) * self.alignment],
+-                        dtype=torch.int8,
+-                        pin_memory=True,
+-                    )
++                    # A2: allocate from the memfabric offload pool itself so the
++                    # slices belong to the pool that carries the PCIe-TH device
++                    # mapping (offload.get_dva only accepts pool memory).
++                    _bytes = (chunks + 1) * self.alignment
++                    try:
++                        _ptr = int(offload.malloc(_bytes, 0))
++                    except Exception:
++                        _ptr = 0
++                    if not hasattr(self, "_dbg_done"):
++                        self._dbg_done = True
++                        logger.info(
++                            "[POOLDBG] malloc bytes=%d ptr=0x%x reserved=%d rank=%d dev=%s",
++                            _bytes, _ptr, reserved, self.rank, torch.npu.current_device(),
++                        )
++                    if _ptr:
++                        _buf = (ctypes.c_char * _bytes).from_address(_ptr)
++                        raw = torch.frombuffer(_buf, dtype=torch.int8)
++                    else:
++                        raw = offload.empty(
++                            [_bytes],
++                            dtype=torch.int8,
++                            pin_memory=True,
++                        )
+                     self._allocations.append(raw)
+                     offset = (-raw.data_ptr()) % self.alignment
+                     tensor = (
+@@ -80,6 +105,27 @@ class MemFabricKVPool:
+                     )
+                 component.append(tensor)
+             self.buffers.append(component)
++        # A2: the pool slices are host DRAM; expose the PCIe-TH device mapping
++        # (see the memfabric A2 patch) so the fused AIV kernels can read them.
++        self.dev_ptrs = []
++        for component in self.buffers:
++            devs = []
++            for tensor in component:
++                dev = tensor.data_ptr()
++                try:
++                    mapped = self.offload.get_dva(tensor.data_ptr())
++                    if not hasattr(self, "_dbg_dva"):
++                        self._dbg_dva = True
++                        logger.info(
++                            "[POOLDBG] get_dva(0x%x) -> 0x%x mapped=%s",
++                            tensor.data_ptr(), int(mapped or 0), int(mapped or 0) != tensor.data_ptr(),
++                        )
++                    if mapped:
++                        dev = int(mapped)
++                except Exception:
++                    pass
++                devs.append(dev)
++            self.dev_ptrs.append(devs)
+         self._publish_fence = torch.zeros(1, dtype=torch.int32, device=device)
+ 
+     def publish(self):
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_npu_indexer.py b/python/sglang/srt/layers/attention/dsa/dsa_npu_indexer.py
+index dd211e29..acd4e89f 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_npu_indexer.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_npu_indexer.py
+@@ -371,7 +371,22 @@ class DSANPUIndexerMixin:
+                 sparse_mode=3,
+             )
+             # Keep DSA top-k as [T, K]; NPU attention expands it when needed.
+-            return topk_indices[0].squeeze(1)
++            indices = topk_indices[0].squeeze(1)
++            if (
++                envs.SGLANG_NPU_DSA_CANONICAL_FULL_KV_ORDER.get()
++                and forward_batch.forward_mode.is_decode()
++            ):
++                # Full-coverage attention has no selection to perform. Preserve
++                # chronological reduction order across native SFA and HiSparse.
++                lengths = actual_seq_lengths_kv.to(
++                    device=indices.device, dtype=torch.int32
++                ).reshape(-1, 1)
++                positions = torch.arange(
++                    indices.shape[-1], dtype=indices.dtype, device=indices.device
++                ).unsqueeze(0)
++                full_indices = torch.where(positions < lengths, positions, -1)
++                indices = torch.where(lengths <= self.index_topk, full_indices, indices)
++            return indices
+ 
+     def do_npu_cp_balance_indexer(
+         self,

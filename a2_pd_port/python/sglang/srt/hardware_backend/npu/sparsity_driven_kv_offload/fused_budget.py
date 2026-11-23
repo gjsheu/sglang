@@ -215,13 +215,14 @@ class BudgetPlan:
         # get_index_k_buffer returns one layer: [pages, page_size, 1, head_dim].
         # Its pages already include the native allocator's dummy page.
         host_token_capacity = key.shape[0] * self.page_size
-        # A2: the host KV pool is sized from the device KV pages, which on a
-        # large model can demand hundreds of GB per rank. Clamp it so the host
-        # shm allocator can actually reserve the segment.
         import os as _os
         _cap = int(_os.environ.get("HISPARSE_HOST_TOKENS", "0"))
-        if _cap > 0:  # 0 disables the clamp
-            host_token_capacity = min(host_token_capacity, _cap)
+        if _cap > 0 and host_token_capacity > _cap:
+            raise ValueError(
+                f"Host KV capacity {host_token_capacity} exceeds HISPARSE_HOST_TOKENS={_cap}. "
+                "Reduce --max-total-tokens, accounting for the allocator's dummy page, "
+                "or increase HISPARSE_HOST_TOKENS."
+            )
         self.host_token_capacity = host_token_capacity
         self.host_kv_spec = BufferSpec(
             (1, self.host_token_capacity, 1, self.kv_cache_dim),
