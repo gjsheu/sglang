@@ -196,6 +196,16 @@ def handle_model_specific_adjustments(server_args: Any):
             "(DeepSeek Sparse Attention) models."
         )
 
+    if (
+        cfg.enable_dsa_cache_layer_split
+        and get_platform().is_npu
+        and cfg.indexer_kv_cache_dtype in ("fp8", "mxfp4")
+    ):
+        raise ValueError(
+            "--enable-dsa-cache-layer-split does not support an explicit "
+            "FP8 or MXFP4 indexer cache on NPU. Disable the layer split."
+        )
+
     if cfg.enable_cp_decode_attn_tp:
         from sglang.srt.layers.cp.cp_decode_attn_tp import (
             CP_DECODE_ATTN_TP_SUPPORTED_ARCHS,

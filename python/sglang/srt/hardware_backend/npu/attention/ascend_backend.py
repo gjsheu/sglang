@@ -85,6 +85,17 @@ def _is_dflash_verify(spec_info: Optional[SpecInput]) -> bool:
     )
 
 
+def _has_tp_sliced_indexer(model: torch.nn.Module) -> bool:
+    for layer in model.modules():
+        attention = getattr(layer, "self_attn", None)
+        boundary = getattr(layer, "attn_boundary", None)
+        if getattr(attention, "indexer", None) is not None and getattr(
+            boundary, "input_on_attn_tp_slices", False
+        ):
+            return True
+    return False
+
+
 def _expand_dsa_sparse_indices(topk_indices: torch.Tensor) -> torch.Tensor:
     """Expand [T, K] to [T, 1, K] for NPU sparse attention."""
     if topk_indices.dim() == 2:
@@ -434,6 +445,12 @@ class AscendAttnBackend(AttentionBackend):
         if self.qli_v2_mode is not None:
             config = model_runner.model_config.hf_text_config
             self.qli_heads, self.qli_topk = config.index_n_heads, config.index_topk
+            # Decode shares one plan across layers. If an indexer receives
+            # TP-sliced input, score the full request batch in every layer.
+            if self.use_decode_indexer_request_shard:
+                self.use_decode_indexer_request_shard = not _has_tp_sliced_indexer(
+                    model_runner.model
+                )
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.max_kv_len = self.req_to_token_pool.row_width
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size

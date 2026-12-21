@@ -65,13 +65,13 @@ def _quantize_npu_indexer_activation(x, hadamard, dst_type, scale_type):
 @lru_cache(maxsize=1)
 def load_npu_v2_indexer_ops():
     try:
-        from cann_ops_transformer.ops import (
+        from sgl_kernel_npu.operators.indexer import (
             quant_lightning_indexer,
             quant_lightning_indexer_metadata,
         )
     except ImportError as exc:
         raise RuntimeError(
-            "The Ascend 950 V2 indexer requires cann_ops_transformer.ops."
+            "The Ascend 950 V2 indexer requires the sgl-kernel-npu quantized indexer operators."
         ) from exc
     return quant_lightning_indexer, quant_lightning_indexer_metadata
 
@@ -122,11 +122,11 @@ def _score_npu_v2_indexer(
     score, _ = load_npu_v2_indexer_ops()
     cu_q, used_k, metadata = plan
     indices, *_ = score(
-        query=query,
-        key=key,
-        weights=weights.reshape(-1, query.shape[1]).float(),
-        query_dequant_scale=query_scale,
-        key_dequant_scale=key_scale,
+        query,
+        key,
+        weights.reshape(-1, query.shape[1]).float(),
+        query_scale,
+        key_scale,
         cu_seqlens_q=cu_q,
         cu_seqlens_k=None,
         seqused_q=None,

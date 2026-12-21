@@ -40,6 +40,7 @@ try:
     from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
         AscendAttnBackend,
         ForwardMetadata,
+        _has_tp_sliced_indexer,
     )
     from sglang.srt.hardware_backend.npu.kv_capability import resolve_kv_capability
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
@@ -189,6 +190,21 @@ def _build_pool(
             kv_capability=capability,
             **kwargs,
         )
+
+
+class TestV2DecodeIndexerLayout(CustomTestCase):
+    def test_mixed_indexer_layers_use_full_requests(self):
+        def layer(sliced, indexer):
+            return SimpleNamespace(
+                self_attn=SimpleNamespace(indexer=indexer),
+                attn_boundary=SimpleNamespace(input_on_attn_tp_slices=sliced),
+            )
+
+        layers = [layer(False, object()), layer(True, None)]
+        model = SimpleNamespace(modules=lambda: iter(layers))
+        self.assertFalse(_has_tp_sliced_indexer(model))
+        layers.append(layer(True, object()))
+        self.assertTrue(_has_tp_sliced_indexer(model))
 
 
 class TestNpuMlaPoolLayout(CustomTestCase):

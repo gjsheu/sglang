@@ -786,11 +786,13 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             )
 
             load_npu_v2_indexer_ops()
-            if self.indexer_kv_store_mxfp4 and not hasattr(
-                torch_npu, "float4_e2m1fn_x2"
+            if self.indexer_kv_store_mxfp4 and not (
+                hasattr(torch_npu, "float4_e2m1fn_x2")
+                and hasattr(torch_npu, "npu_dynamic_mx_quant")
+                and hasattr(torch, "float8_e8m0fnu")
             ):
                 raise RuntimeError(
-                    "MXFP4 indexer requires torch-npu with FP4 dynamic quantization."
+                    "MXFP4 indexer requires torch-npu FP4 dynamic quantization and torch E8M0 scales."
                 )
         self.index_k_storage_dim = (
             index_head_dim // 2 if self.indexer_kv_store_mxfp4 else index_head_dim
