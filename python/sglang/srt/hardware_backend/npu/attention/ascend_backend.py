@@ -997,7 +997,6 @@ class AscendAttnBackend(AttentionBackend):
             _get_indexer_query_shard,
             _plan_npu_v2_indexer,
         )
-        from sglang.srt.layers.layer_boundary import get_attn_tp_context
 
         fm = self.forward_metadata
         mode = forward_batch.forward_mode
@@ -1009,10 +1008,9 @@ class AscendAttnBackend(AttentionBackend):
                     return
                 q, k = fm.actual_seq_lengths_q, fm.actual_seq_lengths_kv
             else:
-                if not get_attn_tp_context().use_input_scattered(forward_batch):
-                    shard = _get_indexer_query_shard(
-                        forward_batch, forward_batch.positions.shape[0]
-                    )
+                shard = _get_indexer_query_shard(
+                    forward_batch, forward_batch.positions.shape[0]
+                )
                 if shard is None:
                     q = forward_batch.extend_seq_lens.cumsum(0)
                     k = forward_batch.seq_lens
