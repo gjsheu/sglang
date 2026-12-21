@@ -434,18 +434,6 @@ class AscendAttnBackend(AttentionBackend):
         if self.qli_v2_mode is not None:
             config = model_runner.model_config.hf_text_config
             self.qli_heads, self.qli_topk = config.index_n_heads, config.index_topk
-            # TP-sliced layer inputs can bypass indexer sharding. Use the full
-            # batch throughout such models so all V2 layers share one plan.
-            self.qli_v2_full_batch = any(
-                getattr(
-                    getattr(layer, "attn_boundary", None),
-                    "input_on_attn_tp_slices",
-                    False,
-                )
-                for layer in model_runner.model.modules()
-            )
-            if self.qli_v2_full_batch:
-                self.use_decode_indexer_request_shard = False
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.max_kv_len = self.req_to_token_pool.row_width
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
@@ -1027,9 +1015,7 @@ class AscendAttnBackend(AttentionBackend):
             else:
                 q = forward_batch.extend_seq_lens.cumsum(0)
                 k = forward_batch.seq_lens
-                if self.qli_v2_full_batch:
-                    forward_batch.npu_indexer_query_shard = None
-                elif not get_attn_tp_context().use_input_scattered(forward_batch):
+                if not get_attn_tp_context().use_input_scattered(forward_batch):
                     shard = _get_indexer_query_shard(
                         forward_batch, forward_batch.positions.shape[0]
                     )
