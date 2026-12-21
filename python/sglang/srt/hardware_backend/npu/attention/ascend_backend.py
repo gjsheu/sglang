@@ -154,7 +154,8 @@ class ForwardMetadata:
     # None means the local prefix pages are full and need no token compaction.
     prefix_token_indices: Optional[torch.Tensor] = None
     flatten_prefix_block_tables: Optional[torch.Tensor] = None
-    qli_v2_plan: Optional[tuple] = None
+    # Plans for full and TP-sharded indexer inputs, respectively.
+    qli_v2_plans: Optional[tuple] = None
 
 
 class AscendAttnMaskBuilder:
@@ -429,6 +430,20 @@ class AscendAttnBackend(AttentionBackend):
         # corresponding ForwardBatch fields.
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
+        pool = getattr(self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool)
+        self.qli_v2_mode = getattr(pool, "indexer_v2_quant_mode", None)
+        if self.qli_v2_mode is not None:
+            config = model_runner.model_config.hf_text_config
+            self.qli_heads, self.qli_topk = config.index_n_heads, config.index_topk
+            # Some layer boundaries supply TP-sliced inputs and bypass request sharding.
+            self.qli_has_sliced_inputs = any(
+                getattr(
+                    getattr(layer, "attn_boundary", None),
+                    "input_on_attn_tp_slices",
+                    False,
+                )
+                for layer in model_runner.model.modules()
+            )
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.max_kv_len = self.req_to_token_pool.row_width
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
@@ -981,6 +996,62 @@ class AscendAttnBackend(AttentionBackend):
                 self.forward_metadata, forward_batch.seq_lens
             )
         self.graph_mode = False
+        self.init_forward_metadata_in_graph(forward_batch)
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        """Record one V2 plan per active indexer layout using this step's lengths."""
+        if getattr(self, "qli_v2_mode", None) is None or forward_batch.batch_size == 0:
+            return
+        from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
+            _decode_indexer_shard,
+            _get_indexer_query_shard,
+            _plan_npu_v2_indexer,
+        )
+        from sglang.srt.layers.layer_boundary import get_attn_tp_context
+
+        fm = self.forward_metadata
+        mode = forward_batch.forward_mode
+        shard = None
+        if (
+            mode.is_extend()
+            and not mode.is_target_verify()
+            and not mode.is_draft_extend_v2()
+        ):
+            if dsa_use_prefill_cp(forward_batch):
+                # CP prepares its rank-local token lengths in prepare_dsa_cp_metadata.
+                if not getattr(forward_batch, "dsa_cp_metadata_prepared", False):
+                    return
+                q, k = fm.actual_seq_lengths_q, fm.actual_seq_lengths_kv
+            else:
+                q = forward_batch.extend_seq_lens.cumsum(0)
+                k = forward_batch.seq_lens
+                if not get_attn_tp_context().use_input_scattered(forward_batch):
+                    shard = _get_indexer_query_shard(
+                        forward_batch, forward_batch.positions.shape[0]
+                    )
+        else:
+            q = fm.actual_seq_lengths_q
+            k = fm.seq_lens_cpu_int if fm.seq_lens_cpu_int is not None else fm.seq_lens
+            if self.use_decode_indexer_request_shard:
+                shard = _decode_indexer_shard(forward_batch, q, k)
+
+        def plan(q_ends, k_lens):
+            return _plan_npu_v2_indexer(
+                q_ends,
+                k_lens,
+                self.device,
+                self.qli_heads,
+                self.qli_topk,
+                self.qli_v2_mode,
+            )
+
+        full = plan(q, k) if shard is None or self.qli_has_sliced_inputs else None
+        local = (
+            plan(shard.actual_seq_lengths_q, shard.actual_seq_lengths_kv)
+            if shard is not None and (shard.num_real or shard.request_rows is None)
+            else None
+        )
+        fm.qli_v2_plans = (full, local)
 
     def _create_forward_metadata(self) -> ForwardMetadata:
         """Create the metadata object for one forward pass."""
@@ -1956,6 +2027,7 @@ class AscendAttnBackend(AttentionBackend):
         # downstream reader sees the local rows (parity with the model hook).
         forward_batch.positions = local_positions
         forward_batch.dsa_cp_metadata_prepared = True
+        self.init_forward_metadata_in_graph(forward_batch)
 
     def do_cp_balance_attn(
         self,

@@ -91,19 +91,19 @@ def _quantize_npu_mxfp4_indexer(x, hadamard):
     )
 
 
-def _plan_npu_v2_indexer(query, seq_lens_q, seq_lens_k, topk, quant_mode):
+def _plan_npu_v2_indexer(seq_lens_q, seq_lens_k, device, num_heads, topk, quant_mode):
     _, make_metadata = load_npu_v2_indexer_ops()
     # DSA v1 stores the cumulative ends; V2 consumes a leading zero too.
-    ends_q = seq_lens_q.to(device=query.device, dtype=torch.int32)
+    ends_q = seq_lens_q.to(device=device, dtype=torch.int32)
     cu_q = torch.cat((ends_q.new_zeros(1), ends_q))
-    used_k = seq_lens_k.to(device=query.device, dtype=torch.int32)
+    used_k = seq_lens_k.to(device=device, dtype=torch.int32)
     metadata = make_metadata(
         cu_seqlens_q=cu_q,
         seqused_q=None,
         seqused_k=used_k,
         cmp_residual_k=None,
         batch_size=used_k.numel(),
-        num_heads_q=query.shape[1],
+        num_heads_q=num_heads,
         num_heads_k=1,
         head_dim=128,
         quant_mode=quant_mode,
@@ -344,6 +344,20 @@ def _build_decode_indexer_shard(
         actual_seq_lengths_q=local_query_ends,
         actual_seq_lengths_kv=kv_lens[request_rows],
         request_rows=request_rows,
+    )
+
+
+def _decode_indexer_shard(forward_batch, query_ends, kv_lens):
+    mode = forward_batch.forward_mode
+    if mode.is_decode():
+        width = 1
+    elif mode.is_target_verify() and forward_batch.ragged_verify_layout is None:
+        width = int(forward_batch.spec_info.draft_token_num)
+    else:
+        return None
+    parallel = get_parallel()
+    return _build_decode_indexer_shard(
+        width, query_ends, kv_lens, parallel.attn_tp_size, parallel.attn_tp_rank
     )
 
 
@@ -746,21 +760,11 @@ class DSANPUIndexerMixin:
             attn_backend.use_decode_indexer_request_shard
             and not input_on_attn_tp_slices
         ):
-            request_width = None
-            mode = forward_batch.forward_mode
-            if mode.is_decode():
-                request_width = 1
-            elif mode.is_target_verify() and forward_batch.ragged_verify_layout is None:
-                request_width = int(forward_batch.spec_info.draft_token_num)
-
-            if request_width is not None:
-                shard = _build_decode_indexer_shard(
-                    request_width,
-                    actual_seq_lengths_q,
-                    actual_seq_lengths_kv,
-                    parallel.attn_tp_size,
-                    parallel.attn_tp_rank,
-                )
+            decode_shard = _decode_indexer_shard(
+                forward_batch, actual_seq_lengths_q, actual_seq_lengths_kv
+            )
+            if decode_shard is not None:
+                shard = decode_shard
                 if shard.num_real == 0:
                     # Empty ranks skip scoring and still join the gather.
                     empty_topk = torch.empty(
@@ -807,23 +811,6 @@ class DSANPUIndexerMixin:
 
             quant_mode = getattr(pool, "indexer_v2_quant_mode", None)
             if quant_mode is not None:
-                metadata = attn_backend.forward_metadata
-                layout = (shard is not None, bs, query.shape[:2], self.index_topk)
-                cached = metadata.qli_v2_plan
-                # Graph warmup and capture can traverse the same metadata object.
-                # Rebuild on the first layer of each traversal so replay records
-                # the planner and reads the current sequence lengths.
-                if cached is None or layer_id <= cached[0] or layout != cached[1]:
-                    plan = _plan_npu_v2_indexer(
-                        query,
-                        actual_seq_lengths_q,
-                        actual_seq_lengths_kv,
-                        self.index_topk,
-                        quant_mode,
-                    )
-                else:
-                    plan = cached[2]
-                metadata.qli_v2_plan = (layer_id, layout, plan)
                 key_scale = pool.get_index_k_scale_buffer(layer_id)
                 if use_mxfp4:
                     query, query_scale = _quantize_npu_mxfp4_indexer(
@@ -851,7 +838,7 @@ class DSANPUIndexerMixin:
                     block_table,
                     self.index_topk,
                     quant_mode,
-                    plan,
+                    attn_backend.forward_metadata.qli_v2_plans[shard is not None],
                 )
             elif use_quant_indexer:
                 query, query_scale = _quantize_npu_indexer_activation(
