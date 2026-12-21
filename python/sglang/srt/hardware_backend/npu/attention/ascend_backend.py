@@ -1002,23 +1002,20 @@ class AscendAttnBackend(AttentionBackend):
         fm = self.forward_metadata
         mode = forward_batch.forward_mode
         shard = None
-        if (
-            mode.is_extend()
-            and not mode.is_target_verify()
-            and not mode.is_draft_extend_v2()
-        ):
+        if mode.is_extend_without_speculative():
             if dsa_use_prefill_cp(forward_batch):
                 # CP prepares its rank-local token lengths in prepare_dsa_cp_metadata.
                 if not getattr(forward_batch, "dsa_cp_metadata_prepared", False):
                     return
                 q, k = fm.actual_seq_lengths_q, fm.actual_seq_lengths_kv
             else:
-                q = forward_batch.extend_seq_lens.cumsum(0)
-                k = forward_batch.seq_lens
                 if not get_attn_tp_context().use_input_scattered(forward_batch):
                     shard = _get_indexer_query_shard(
                         forward_batch, forward_batch.positions.shape[0]
                     )
+                if shard is None:
+                    q = forward_batch.extend_seq_lens.cumsum(0)
+                    k = forward_batch.seq_lens
         else:
             q = fm.actual_seq_lengths_q
             k = fm.seq_lens_cpu_int if fm.seq_lens_cpu_int is not None else fm.seq_lens
