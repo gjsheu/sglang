@@ -154,8 +154,7 @@ class ForwardMetadata:
     # None means the local prefix pages are full and need no token compaction.
     prefix_token_indices: Optional[torch.Tensor] = None
     flatten_prefix_block_tables: Optional[torch.Tensor] = None
-    # Plans for full and TP-sharded indexer inputs, respectively.
-    qli_v2_plans: Optional[tuple] = None
+    qli_v2_plan: Optional[tuple] = None
 
 
 class AscendAttnMaskBuilder:
@@ -435,8 +434,9 @@ class AscendAttnBackend(AttentionBackend):
         if self.qli_v2_mode is not None:
             config = model_runner.model_config.hf_text_config
             self.qli_heads, self.qli_topk = config.index_n_heads, config.index_topk
-            # Some layer boundaries supply TP-sliced inputs and bypass request sharding.
-            self.qli_has_sliced_inputs = any(
+            # TP-sliced layer inputs can bypass indexer sharding. Use the full
+            # batch throughout such models so all V2 layers share one plan.
+            self.qli_v2_full_batch = any(
                 getattr(
                     getattr(layer, "attn_boundary", None),
                     "input_on_attn_tp_slices",
@@ -444,6 +444,8 @@ class AscendAttnBackend(AttentionBackend):
                 )
                 for layer in model_runner.model.modules()
             )
+            if self.qli_v2_full_batch:
+                self.use_decode_indexer_request_shard = False
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.max_kv_len = self.req_to_token_pool.row_width
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
@@ -999,7 +1001,7 @@ class AscendAttnBackend(AttentionBackend):
         self.init_forward_metadata_in_graph(forward_batch)
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
-        """Record one V2 plan per active indexer layout using this step's lengths."""
+        """Prepare the V2 indexer plan shared by all layers in this forward."""
         if getattr(self, "qli_v2_mode", None) is None or forward_batch.batch_size == 0:
             return
         from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
@@ -1025,7 +1027,9 @@ class AscendAttnBackend(AttentionBackend):
             else:
                 q = forward_batch.extend_seq_lens.cumsum(0)
                 k = forward_batch.seq_lens
-                if not get_attn_tp_context().use_input_scattered(forward_batch):
+                if self.qli_v2_full_batch:
+                    forward_batch.npu_indexer_query_shard = None
+                elif not get_attn_tp_context().use_input_scattered(forward_batch):
                     shard = _get_indexer_query_shard(
                         forward_batch, forward_batch.positions.shape[0]
                     )
@@ -1035,23 +1039,14 @@ class AscendAttnBackend(AttentionBackend):
             if self.use_decode_indexer_request_shard:
                 shard = _decode_indexer_shard(forward_batch, q, k)
 
-        def plan(q_ends, k_lens):
-            return _plan_npu_v2_indexer(
-                q_ends,
-                k_lens,
-                self.device,
-                self.qli_heads,
-                self.qli_topk,
-                self.qli_v2_mode,
-            )
-
-        full = plan(q, k) if shard is None or self.qli_has_sliced_inputs else None
-        local = (
-            plan(shard.actual_seq_lengths_q, shard.actual_seq_lengths_kv)
-            if shard is not None and (shard.num_real or shard.request_rows is None)
-            else None
+        if shard is not None:
+            if shard.request_rows is not None and not shard.num_real:
+                fm.qli_v2_plan = None
+                return
+            q, k = shard.actual_seq_lengths_q, shard.actual_seq_lengths_kv
+        fm.qli_v2_plan = _plan_npu_v2_indexer(
+            q, k, self.device, self.qli_heads, self.qli_topk, self.qli_v2_mode
         )
-        fm.qli_v2_plans = (full, local)
 
     def _create_forward_metadata(self) -> ForwardMetadata:
         """Create the metadata object for one forward pass."""

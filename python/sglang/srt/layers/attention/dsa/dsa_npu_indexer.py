@@ -838,7 +838,7 @@ class DSANPUIndexerMixin:
                     block_table,
                     self.index_topk,
                     quant_mode,
-                    attn_backend.forward_metadata.qli_v2_plans[shard is not None],
+                    attn_backend.forward_metadata.qli_v2_plan,
                 )
             elif use_quant_indexer:
                 query, query_scale = _quantize_npu_indexer_activation(
