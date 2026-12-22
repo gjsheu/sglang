@@ -16,6 +16,7 @@ from sglang.srt.mem_cache.kv_cache_dtype import (
     QUANT_MODE_FP8,
     QUANT_MODE_MXFP4,
     QUANT_MODE_TOKEN_INT8,
+    QUANT_MODE_V2_INT8,
 )
 from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKOnlyPool,
@@ -773,11 +774,15 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if index_kpool > 1 and indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
             raise ValueError("INT8 indexer KV cache is not supported with NPU KPool.")
         self.indexer_kv_store_mxfp4 = indexer_quant_mode == QUANT_MODE_MXFP4
-        self.indexer_v2_quant_mode = (
-            indexer_quant_mode
-            if indexer_quant_mode in (QUANT_MODE_FP8, QUANT_MODE_MXFP4)
-            else None
-        )
+        if indexer_quant_mode in (QUANT_MODE_FP8, QUANT_MODE_MXFP4):
+            self.indexer_v2_quant_mode = indexer_quant_mode
+        elif (
+            indexer_quant_mode == QUANT_MODE_TOKEN_INT8
+            and envs.SGLANG_NPU_USE_INT8_INDEXER_V2.get()
+        ):
+            self.indexer_v2_quant_mode = QUANT_MODE_V2_INT8
+        else:
+            self.indexer_v2_quant_mode = None
         if self.indexer_v2_quant_mode is not None:
             if index_head_dim != 128 or index_kpool != 1:
                 raise ValueError("V2 indexer cache requires head dim 128 and no KPool.")

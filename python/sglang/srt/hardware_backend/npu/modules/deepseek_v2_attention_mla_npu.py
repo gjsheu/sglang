@@ -475,6 +475,11 @@ def forward_dsa_prepare_npu(
             if q_event is not None:
                 torch.npu.current_stream().wait_event(q_event)
         else:
+            # Interleaved RoPE consumes positions for the whole attention batch.
+            if _use_ag_after_qlora and input_on_attn_tp_slices:
+                fused_qkv_a_proj_out = scattered_to_tp_attn_full(
+                    fused_qkv_a_proj_out, forward_batch
+                )
             if (
                 fused_qkv_a_proj_out.shape[0] < 65535
                 and not dsa_use_prefill_cp(forward_batch)

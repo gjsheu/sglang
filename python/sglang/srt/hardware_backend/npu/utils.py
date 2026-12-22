@@ -112,6 +112,15 @@ def set_default_server_args(args: "ServerArgs"):
 
     cfg = resolving_view(args)
 
+    if (
+        cfg.tp_size > 1
+        and cfg.indexer_kv_cache_dtype == "int8"
+        and envs.SGLANG_NPU_USE_INT8_INDEXER_V2.get()
+        and is_npu_arch22()
+    ):
+        # Initialize HCCL before the bundled AICPU indexer metadata kernel first runs.
+        declare_resolution(args, "set_default_server_args", pre_warm_nccl=True)
+
     # NPU only works with "ascend" attention backend for now
     declare_resolution(
         args,

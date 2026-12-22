@@ -14,6 +14,7 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
 from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
 from sglang.srt.layers.dp_attention import attn_tp_all_gather_into_tensor
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
+from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_V2_INT8
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
@@ -71,7 +72,7 @@ def load_npu_v2_indexer_ops():
         )
     except ImportError as exc:
         raise RuntimeError(
-            "The Ascend 950 V2 indexer requires the sgl-kernel-npu quantized indexer operators."
+            "The Ascend V2 indexer requires the sgl-kernel-npu quantized indexer operators."
         ) from exc
     return quant_lightning_indexer, quant_lightning_indexer_metadata
 
@@ -97,6 +98,8 @@ def _plan_npu_v2_indexer(seq_lens_q, seq_lens_k, device, num_heads, topk, quant_
     ends_q = seq_lens_q.to(device=device, dtype=torch.int32)
     cu_q = torch.cat((ends_q.new_zeros(1), ends_q))
     used_k = seq_lens_k.to(device=device, dtype=torch.int32)
+    if quant_mode == QUANT_MODE_V2_INT8 and num_heads == 32:
+        num_heads = 64
     metadata = make_metadata(
         cu_seqlens_q=cu_q,
         seqused_q=None,
@@ -121,10 +124,17 @@ def _score_npu_v2_indexer(
 ):
     score, _ = load_npu_v2_indexer_ops()
     cu_q, used_k, metadata = plan
+    weight_dtype = torch.float16 if quant_mode == QUANT_MODE_V2_INT8 else torch.float32
+    weights = weights.reshape(query.shape[:2]).to(weight_dtype)
+    if quant_mode == QUANT_MODE_V2_INT8 and query.shape[1] == 32:
+        # A3 V2 requires 64 heads. Give the extra heads zero score weight.
+        weights = torch.nn.functional.pad(weights, (0, 32))
+        query_scale = torch.nn.functional.pad(query_scale, (0, 32), value=1)
+        query = torch.nn.functional.pad(query, (0, 0, 0, 32))
     indices, *_ = score(
         query,
         key,
-        weights.reshape(-1, query.shape[1]).float(),
+        weights,
         query_scale,
         key_scale,
         cu_seqlens_q=cu_q,
@@ -595,6 +605,8 @@ class DSANPUIndexerMixin:
 
             k_proj = self.wk(x)[0]  # [b, s, 7168] @ [7168, 128] = [b, s, 128]
             k = self.k_norm(k_proj)
+            if _use_ag_after_qlora and input_on_attn_tp_slices:
+                k = scattered_to_tp_attn_full(k, forward_batch)
             k_pe, k_nope = torch.split(
                 k,
                 [self.rope_head_dim, self.head_dim - self.rope_head_dim],

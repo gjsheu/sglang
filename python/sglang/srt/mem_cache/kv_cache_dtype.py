@@ -27,10 +27,11 @@ TORCH_DTYPE_TO_KV_CACHE_STR = {
 
 # Quantization recipes of the NPU DSA quantized indexer cache. Unlike the
 # quant_lightning_indexer (v2) FP8/MXFP8/FP4 quant modes, the INT8 recipe
-# runs the v1 npu_quant_lightning_indexer op, where the quantization is
+# defaults to the v1 npu_quant_lightning_indexer op, where the quantization is
 # implied by the INT8 key dtype (its quant_mode args stay 0).
 QUANT_MODE_TOKEN_INT8 = 0
 QUANT_MODE_FP8 = 1
+QUANT_MODE_V2_INT8 = 2
 QUANT_MODE_MXFP4 = 5
 
 _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE = {
