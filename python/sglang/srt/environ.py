@@ -1509,6 +1509,7 @@ class Envs:
     # Ascend NPU
     # ===================================================================
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
+    SGLANG_ASCEND_MEGAMOE_PREFILL_CAP = EnvInt(0)
     SGLANG_ASCEND_FLASH_KDA = EnvBool(False)
     SGLANG_USE_ASCEND_MEGA_KDA = EnvBool(False)
     # True means an unrotated dense DSpark draft needs correction for a GLM DSA

@@ -235,6 +235,13 @@ class AscendOpsDispatcher(BaseDispatcher):
                 prefill_capacity if is_arch35 else min(prefill_capacity, 4096)
             )
             self._fused_full_prefill_capacity = self._fused_prefill_capacity
+            # SP-MoE may route only a slice of the global chunk per rank.
+            # _dispatch_fused_op still checks every batch against this limit.
+            limit = envs.SGLANG_ASCEND_MEGAMOE_PREFILL_CAP.get()
+            if limit:
+                if not is_arch35 or not 0 < limit <= prefill_capacity:
+                    raise ValueError("Invalid Ascend 950 MegaMoE prefill capacity")
+                self._fused_prefill_capacity = limit
         if self.moe_ascend_ops_config.decode == "fused_op":
             decode_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
             if decode_capacity <= 0 or (not is_arch35 and decode_capacity > 4096):
