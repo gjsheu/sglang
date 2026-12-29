@@ -23,13 +23,13 @@ vLLM-Ascend's ``enable_dsa_token_shard`` (``sfa_cp.py``).
 """
 
 from itertools import accumulate
-from typing import List, NamedTuple, Sequence
+from typing import List, NamedTuple, Optional, Sequence
 
 
 class DsaTokenShardPlan(NamedTuple):
     """One attention-TP rank's token slice of an extend batch.
 
-    ``rows`` is ``ceil(num_tokens / tp_size)`` on every rank, which keeps the
+    By default ``rows`` is ``ceil(num_tokens / tp_size)`` on each rank, keeping the
     all-gather regular; ``local_end`` stops at the real tokens and
     ``local_end_with_pad`` does not.
 
@@ -53,6 +53,8 @@ def plan_dsa_token_shard(
     seq_lens: Sequence[int],
     tp_size: int,
     tp_rank: int,
+    *,
+    bounds: Optional[Sequence[int]] = None,
 ) -> DsaTokenShardPlan:
     """Plan one rank's slice. ``seq_lens[i]`` is request i's prefix + extend.
 
@@ -74,8 +76,14 @@ def plan_dsa_token_shard(
     num_tokens = sum(extend_seq_lens)
     rows = -(-num_tokens // tp_size)
     num_tokens_pad = rows * tp_size
-    local_start = tp_rank * rows
-    local_end_with_pad = local_start + rows
+    if bounds is None:
+        local_start = tp_rank * rows
+        local_end_with_pad = local_start + rows
+    else:
+        # Indexer only. The global padded width is still the original TP
+        # alignment, independent of the number of rows scored on this rank.
+        local_start, local_end_with_pad = bounds[tp_rank : tp_rank + 2]
+        rows = local_end_with_pad - local_start
     local_end = min(local_end_with_pad, num_tokens)
 
     query_lens: List[int] = []

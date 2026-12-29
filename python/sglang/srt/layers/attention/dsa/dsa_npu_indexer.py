@@ -185,13 +185,17 @@ def _quantize_npu_indexer_activation(
 
 
 def plan_indexer_query_shard(
-    prefix_lens: List[int], extend_lens: List[int], tp_size: int, tp_rank: int
+    prefix_lens: List[int],
+    extend_lens: List[int],
+    tp_size: int,
+    tp_rank: int,
+    *,
+    bounds: Optional[List[int]] = None,
 ):
     """One attention-TP rank's share of an extend batch's indexer queries.
 
-    The token shard's partition, derived rather than recomputed: the token
-    shard skips this top-k's all-gather on the strength of both picking the
-    same rows, so they must not be two implementations.
+    The indexer shares SFA's row layout unless supplied with explicit
+    balanced bounds. In that case only the top-k rows change owners.
 
     Returns ``(start, rows, num_real, cum_query_lens, key_lens)``.
     """
@@ -200,6 +204,7 @@ def plan_indexer_query_shard(
         [p + e for p, e in zip(prefix_lens, extend_lens)],
         tp_size,
         tp_rank,
+        bounds=bounds,
     )
     return (
         plan.local_start,
@@ -208,6 +213,44 @@ def plan_indexer_query_shard(
         cumulative(plan.query_lens),
         plan.key_lens,
     )
+
+
+def _overlap_counts(lo: int, hi: int, bounds: List[int]) -> List[int]:
+    return [
+        max(0, min(hi, end) - max(lo, start)) for start, end in zip(bounds, bounds[1:])
+    ]
+
+
+class _TopKExchange(NamedTuple):
+    send: List[int]
+    recv: List[int]
+    rows: int
+
+    @classmethod
+    def build(cls, bounds, rank):
+        total, tp = bounds[-1], len(bounds) - 1
+        rows = -(-total // tp)
+        dst = [min(i * rows, total) for i in range(tp + 1)]
+        return cls(
+            _overlap_counts(bounds[rank], bounds[rank + 1], dst),
+            _overlap_counts(dst[rank], dst[rank + 1], bounds),
+            rows,
+        )
+
+    def exchange(self, topk):
+        # Both partitions are rank-ordered. Only real rows cross ranks.
+        real = sum(self.recv)
+        out = topk.new_empty((self.rows, topk.shape[1]))
+        torch.distributed.all_to_all_single(
+            out[:real],
+            topk.contiguous(),
+            output_split_sizes=self.recv,
+            input_split_sizes=self.send,
+            group=get_parallel().attn_tp_group.device_group,
+        )
+        if real < self.rows:
+            out[real:].fill_(-1)
+        return out
 
 
 class _IndexerQueryShard(NamedTuple):
@@ -221,6 +264,7 @@ class _IndexerQueryShard(NamedTuple):
     actual_seq_lengths_q: torch.Tensor
     actual_seq_lengths_kv: torch.Tensor
     request_rows: Optional[slice] = None
+    topk_exchange: Optional[_TopKExchange] = None
 
     def take(self, x: torch.Tensor) -> torch.Tensor:
         if self.request_rows is not None or self.num_real == self.rows:
@@ -252,6 +296,14 @@ class _IndexerQueryShard(NamedTuple):
 
         Sets ``npu_indexer_topk_is_local`` so attention knows which it got.
         """
+        if self.topk_exchange is not None:
+            out = self.topk_exchange.exchange(topk_indices)
+            forward_batch.npu_indexer_topk_is_local = True
+            if self.total == 65536:
+                print_info_once(
+                    f"DSA balanced TopK executed: mode=p0 tokens={self.total} rows={self.rows}"
+                )
+            return out
         plan = get_dsa_token_shard_plan(forward_batch)
         local = plan is not None
         if local and (plan.rows != self.rows or plan.local_start != self.start):
@@ -295,8 +347,35 @@ def _build_indexer_query_shard(
         or sum(extend_lens) == 0
     ):
         return None
+    bounds = exchange = None
+    total = sum(extend_lens)
+    if (
+        envs.SGLANG_ASCEND_DSA_BALANCE_INDEXER.get()
+        and total >= 1024
+        and forward_batch.forward_mode == ForwardMode.EXTEND
+        and forward_batch.spec_info is None
+        and forward_batch.attn_cp_metadata is None
+        and not parallel.dcp_enabled
+        and get_dsa_token_shard_plan(forward_batch) is not None
+    ):
+        from sglang.srt.layers.attention.dsa.utils import kv_balanced_row_bounds
+
+        seq_lens = torch.tensor(
+            [p + n for p, n in zip(prefix_lens, extend_lens)],
+            device="cpu",
+            dtype=torch.int64,
+        )
+        bounds = kv_balanced_row_bounds(
+            seq_lens, extend_lens, total, parallel.attn_tp_size
+        )
+        exchange = _TopKExchange.build(bounds, parallel.attn_tp_rank)
+
     start, rows, num_real, cum_query_lens, key_lens = plan_indexer_query_shard(
-        prefix_lens, extend_lens, parallel.attn_tp_size, parallel.attn_tp_rank
+        prefix_lens,
+        extend_lens,
+        parallel.attn_tp_size,
+        parallel.attn_tp_rank,
+        bounds=bounds,
     )
     # Every rank logs, so a grep counts ranks; /server_info cannot show it.
     print_info_once(
@@ -308,7 +387,8 @@ def _build_indexer_query_shard(
         start=start,
         rows=rows,
         num_real=num_real,
-        total=sum(extend_lens),
+        total=total,
+        topk_exchange=exchange,
         tp_size=parallel.attn_tp_size,
         actual_seq_lengths_q=torch.tensor(
             cum_query_lens, dtype=torch.int32, device=device
@@ -350,7 +430,7 @@ def _get_indexer_query_shard(
         return None
     # SGLang pads the width to a multiple of attn_tp_size; comparing against
     # total alone would disable sharding for 15 token counts in 16.
-    padded = shard.rows * shard.tp_size
+    padded = -(-shard.total // shard.tp_size) * shard.tp_size
     if not shard.total <= num_tokens <= padded:
         print_info_once(
             "DSA indexer query sharding is off for this forward: "
