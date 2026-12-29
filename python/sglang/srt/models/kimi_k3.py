@@ -3621,6 +3621,28 @@ class KimiK3DecoderLayer(nn.Module):
             if dense_dwdp is not None and dense_dwdp.needs_layer_hook(layer_idx)
             else None
         )
+        self._k3_mmrs = (
+            _is_npu
+            and envs.SGLANG_ASCEND_K3_OPROJ_RS.get()
+            and self._sp_moe
+            and _carries_bank_slices(config)
+            and self._dense_dwdp is None
+            and not self.all_reduce_fusion
+            and not k3_sp_collective.enabled()
+            and get_parallel().attn_tp_size == 8
+            and get_parallel().attn_cp_size == 1
+            and not get_parallel().dcp_enabled
+            and not get_parallel().attn_dp_enabled
+            and (
+                isinstance(self.self_attn, KimiK3DeltaAttention)
+                or (
+                    isinstance(self.self_attn, KimiK3MLAAttention)
+                    and self.self_attn.use_output_gate
+                )
+            )
+        )
+        self._mmrs_output = None
+        self._mmrs_hcom = None
         self._declare_stages(config, layer_idx, attn_bank)
 
     def _declare_stages(self, config, layer_idx, attn_bank):
@@ -3663,11 +3685,76 @@ class KimiK3DecoderLayer(nn.Module):
         attention-TP shard (SP-MoE)."""
         if self.all_reduce_fusion:
             return (ReadoutFusion(SumGroup.ATTN_TP, _k3_all_reduce_add),)
+        if self._k3_mmrs:
+            return (ReadoutFusion(SumGroup.ATTN_TP, self._mmrs_add, scatters=True),)
         if self._sp_moe and k3_sp_collective.enabled():
             return (
                 ReadoutFusion(SumGroup.ATTN_TP, _k3_reduce_scatter_add, scatters=True),
             )
         return ()
+
+    def _mmrs_add(self, hidden_states, residual, forward_batch):
+        if self._mmrs_output is not hidden_states:
+            return None
+        self._mmrs_output = None
+        if residual is None:
+            return hidden_states
+        if residual.shape[0] != hidden_states.shape[0]:
+            # The first sparse layer receives a full residual from the dense prefix.
+            from sglang.srt.layers.layer_boundary.adapters.attention import (
+                attn_tp_slice,
+            )
+
+            residual = attn_tp_slice(residual)
+        assert residual.shape == hidden_states.shape
+        return hidden_states + residual
+
+    def _mmrs_prefill(self, hidden_states, positions, forward_batch, zero_allocator):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        if not (
+            forward_batch.forward_mode == ForwardMode.EXTEND
+            and forward_batch.logical_forward_mode == ForwardMode.EXTEND
+            and forward_batch.spec_info is None
+            and hidden_states.shape == (65536, 7168)
+            and hidden_states.dtype == torch.bfloat16
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            return None
+
+        import torch_npu
+
+        proj = self.self_attn.o_proj
+        w = proj.weight
+        if (
+            w.dtype != torch.bfloat16
+            or w.shape != (7168, 1536)
+            or proj.bias is not None
+            or not (w.is_contiguous() or w.t().is_contiguous())
+        ):
+            return None
+        tp = get_parallel().attn_tp_group
+        if self._mmrs_hcom is None:
+            backend = tp.device_group._get_backend(torch.device("npu"))
+            self._mmrs_hcom = backend.get_hccl_comm_name(tp.rank_in_group)
+            logger.info("K3 MMRS enabled for 64K prefill layer=%s", self.layer_idx)
+        x = self.self_attn.forward_pre_o_proj(
+            hidden_states=hidden_states,
+            positions=positions,
+            forward_batch=forward_batch,
+            zero_allocator=zero_allocator,
+        )
+        assert x.shape == (65536, 1536) and x.dtype == torch.bfloat16
+        result, _ = torch_npu.npu_quant_mm_reduce_scatter(
+            x.contiguous(),
+            w.t(),
+            self._mmrs_hcom,
+            tp.world_size,
+            reduce_op="sum",
+            comm_mode="ai_cpu",
+        )
+        self._mmrs_output = result
+        return result
 
     def _run_self_attn(
         self,
@@ -3721,12 +3808,18 @@ class KimiK3DecoderLayer(nn.Module):
             attn_inputs = AttentionInputs(hidden_states, forward_batch, qkv_latent_func)
             get_attn_tp_context().set_attn_inputs(attn_inputs)
 
-        result = self.self_attn(
-            hidden_states=hidden_states,
-            positions=positions,
-            forward_batch=forward_batch,
-            zero_allocator=zero_allocator,
-        )
+        result = None
+        if self._k3_mmrs:
+            result = self._mmrs_prefill(
+                hidden_states, positions, forward_batch, zero_allocator
+            )
+        if result is None:
+            result = self.self_attn(
+                hidden_states=hidden_states,
+                positions=positions,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+            )
         if isinstance(result, tuple):
             result = result[0]
 
