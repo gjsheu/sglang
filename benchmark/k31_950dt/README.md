@@ -39,8 +39,24 @@ Each of eight ranks receives at most 65,536 / 8 = 8,192 rows here.
 The MegaMoE bound is per rank. Leave it unset for other layouts unless
 you know the maximum local shard size. Exceeding it raises an error.
 
+The following three optimizations are opt-in. Restart the server after
+changing any of these flags.
+
+- `SGLANG_ASCEND_K3_OPROJ_RS` fuses the BF16 attention output projection
+  and TP8 reduce-scatter on the 23 sparse layers during full 65,536-row
+  eager prefill. It uses `torch_npu.npu_quant_mm_reduce_scatter`. Shorter
+  batches and decode keep the standard projection.
+- `SGLANG_ASCEND_DSA_BALANCE_INDEXER` partitions prefill indexer queries
+  by cumulative KV length. An all-to-all exchange restores equal row
+  shards for sparse attention. Keep context parallelism disabled here.
+- `SGLANG_ASCEND_K3_PACK_MLA` makes the absorbed K and V projection weights
+  contiguous at load time for Ascend batched matrix multiplication.
+
 ```bash
 model=/work/Kimi-K3.1-Pro
+export SGLANG_ASCEND_K3_OPROJ_RS=1
+export SGLANG_ASCEND_DSA_BALANCE_INDEXER=1
+export SGLANG_ASCEND_K3_PACK_MLA=1
 export SGLANG_USE_ASCEND_MEGA_KDA=1 SGLANG_K3_SP_ATTN_RES=1
 export SGLANG_SET_CPU_AFFINITY=1 SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1 SGLANG_NPU_USE_MULTI_STREAM=1
