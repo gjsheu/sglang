@@ -1510,6 +1510,7 @@ class Envs:
     # ===================================================================
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
     SGLANG_ASCEND_FLASH_KDA = EnvBool(False)
+    SGLANG_USE_ASCEND_MEGA_KDA = EnvBool(False)
     # True means an unrotated dense DSpark draft needs correction for a GLM DSA
     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
     # weights at load time. False preserves the existing loading behavior.

@@ -2517,6 +2517,21 @@ class KimiK3DeltaAttention(nn.Module):
             if self.all_reduce_fusion
             else None
         )
+        self._use_mega_kda = (
+            _is_npu
+            and envs.SGLANG_USE_ASCEND_MEGA_KDA.get()
+            and self.use_full_rank_gate
+            and self._qkvg_gate_float_shard
+            and self.head_tp_size == 8
+            and self.hidden_size == 7168
+            and self.head_dim == 128
+            and self.num_heads == 96
+            and self._o_proj_out_buffer is None
+            and SpeculativeAlgorithm.from_string(
+                get_spec().speculative_algorithm
+            ).is_none()
+        )
+        self._mega_args = None
         conv_weights = self.qkv_conv1d.weight.squeeze(1)
         bias = self.qkv_conv1d.bias
 
@@ -3019,6 +3034,17 @@ class KimiK3DeltaAttention(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
     ) -> torch.Tensor:
+        if (
+            self._use_mega_kda
+            and forward_batch.forward_mode.is_decode()
+            and forward_batch.logical_forward_mode.is_decode()
+        ):
+            from sglang.srt.hardware_backend.npu.attention.kimi_mega_kda import (
+                mega_kda_decode,
+            )
+
+            return mega_kda_decode(self, hidden_states, forward_batch)
+
         core_attn_out = self.forward_pre_o_proj(
             hidden_states=hidden_states,
             positions=positions,
