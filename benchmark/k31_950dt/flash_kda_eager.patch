@@ -1,0 +1,27 @@
+--- a/ops/attention/flash_kda/op_dsl/arch35/flash_kda.py
++++ b/ops/attention/flash_kda/op_dsl/arch35/flash_kda.py
+@@ -602,2 +602,16 @@
++def _reusable_eager_schedule(metadata, spec, cu_seqlens, seqused, device, core_num):
++    # Only SGLang's private, versioned, inference-only TND plans qualify.
++    if (not getattr(metadata, "_sglang_reuse_schedule", False)
++            or torch.is_grad_enabled() or cu_seqlens is None or seqused is not None
++            or metadata.is_inference() or cu_seqlens.is_inference()):
++        return None
++    try:
++        # Reuse the original device, core count, shape, layout, identity and
++        # version checks. On a miss the caller still runs full eager validation.
++        return _capture_schedule(metadata, spec, cu_seqlens, seqused, device, core_num)
++    except (ValueError, KeyError, TypeError):
++        return None
++
++
+ def _flash_kda_fwd_impl(
+     q: torch.Tensor,
+@@ -659,4 +673,7 @@
+     if torch.npu.is_current_stream_capturing():
+         lengths, template = _capture_schedule(metadata, spec, cu_seqlens, seqused, q.device, core_num)
++    elif (schedule := _reusable_eager_schedule(
++            metadata, spec, cu_seqlens, seqused, q.device, core_num)) is not None:
++        lengths, template = schedule
+     else:
+         lengths = read_lengths(cu_seqlens, seqused, spec)

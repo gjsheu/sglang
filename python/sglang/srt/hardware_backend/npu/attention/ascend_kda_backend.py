@@ -9,6 +9,7 @@ from sgl_kernel_npu.operators.attention.kda import (
 from sgl_kernel_npu.operators.mamba import causal_conv1d
 
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     ragged_verify_dense_scatter_indices,
@@ -23,6 +24,60 @@ class _AscendKDAExtendKernel:
     uses_state_checkpoints: bool = False
     wants_int64_query_start_loc: bool = False
 
+    def __init__(self):
+        self.flash_kda = None
+        self.plans = {}
+        if envs.SGLANG_ASCEND_FLASH_KDA.get():
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            if is_npu_arch35():
+                from cann_ops_transformer.ops import flash_kda, flash_kda_metadata
+
+                self.flash_kda = flash_kda
+                self.flash_kda_metadata = flash_kda_metadata
+
+    def flash_plan(self, q, k, v, layer, batch, metadata):
+        lengths = batch.extend_seq_lens_cpu
+        starts = metadata.query_start_loc
+        if not (
+            self.flash_kda is not None
+            and batch.forward_mode.is_extend_without_speculative()
+            and batch.tbo_parent_token_range is None
+            and not metadata.has_mamba_track_mask
+            and q.shape == k.shape == v.shape
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
+            and q.shape[-1] == 128
+            and q.shape[2] <= 96
+            and layer.dt_bias is not None
+            and layer.lower_bound is not None
+            and -5.0 <= layer.lower_bound < 0
+            and lengths is not None
+            and len(lengths) == starts.numel() - 1
+            and len(lengths) > 0
+            and min(lengths) > 0
+            and sum(lengths) == q.shape[1]
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            return None
+
+        key = (starts, q.shape, q.device)
+        if key not in self.plans:
+            # The arch35 eager schedule checks identity and version of both
+            # private tensors. Keep them together for this forward only.
+            with torch.inference_mode(False):
+                cu = starts.to(dtype=torch.int32, copy=True).contiguous()
+                plan = self.flash_kda_metadata(
+                    cu,
+                    batch_size=len(lengths),
+                    nheads_qk=q.shape[2],
+                    nheads_v=v.shape[2],
+                    seqlens=q.shape[1],
+                    layout="TND",
+                )
+            plan._sglang_reuse_schedule = True
+            self.plans[key] = cu, plan
+        return self.plans[key]
+
     def extend(
         self,
         q: torch.Tensor,
@@ -34,15 +89,10 @@ class _AscendKDAExtendKernel:
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        flash_plan=None,
         return_intermediate_states: bool = False,
         **kwargs,
     ):
-        chunk_size = 64
-        q = l2norm_fwd(q.contiguous())
-        k = l2norm_fwd(k.contiguous())
-        v = v.contiguous()
-        g = g.contiguous()
-        beta = beta.contiguous()
         # chunk_kda_fwd accepts one initial state per logical sequence, while
         # SGLang owns a slot-indexed persistent pool. Gather the active slots in
         # canonical contiguous [N, H, V, K] layout and scatter final_state back.
@@ -55,27 +105,57 @@ class _AscendKDAExtendKernel:
         gather_indices = source_indices.clamp_min(0)
         # aclnnIndexSelect can reject a per-layer view's nonzero storage offset on A5.
         initial_state = ssm_states[gather_indices].to(dtype=torch.float32).contiguous()
-        scale = k.shape[-1] ** -0.5
-        query_start_loc = query_start_loc.to(dtype=torch.int64).contiguous()
+        if flash_plan is not None:
+            cu, plan = flash_plan
+            out, final_state, _ = self.flash_kda(
+                q.squeeze(0).contiguous(),
+                k.squeeze(0).contiguous(),
+                v.squeeze(0).contiguous(),
+                g.reshape_as(v).squeeze(0).contiguous(),
+                beta.squeeze(0).contiguous(),
+                plan,
+                initial_state=initial_state,
+                A_log=kwargs["A_log"].reshape(-1).contiguous(),
+                dt_bias=kwargs["dt_bias"].reshape(-1).contiguous(),
+                cu_seqlens=cu,
+                scale=k.shape[-1] ** -0.5,
+                output_final_state=True,
+                return_intermediate_states=False,
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                use_beta_sigmoid_in_kernel=True,
+                lower_bound=kwargs["lower_bound"],
+                layout="TND",
+            )
+            out = out.unsqueeze(0)
+        else:
+            chunk_size = 64
+            q = l2norm_fwd(q.contiguous())
+            k = l2norm_fwd(k.contiguous())
+            v = v.contiguous()
+            g = g.contiguous()
+            beta = beta.contiguous()
+            scale = k.shape[-1] ** -0.5
+            query_start_loc = query_start_loc.to(dtype=torch.int64).contiguous()
 
-        outputs = chunk_kda_fwd(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            scale=scale,
-            initial_state=initial_state,
-            output_final_state=True,
-            cu_seqlens=query_start_loc,
-            chunk_size=chunk_size,
-            layout="BSND",
-            safe_gate=False,
-            use_gate_in_kernel=False,
-            state_v_first=True,
-            output_h=return_intermediate_states,
-        )
-        out, final_state, chunk_states = outputs[0], outputs[1], outputs[10]
+            outputs = chunk_kda_fwd(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                scale=scale,
+                initial_state=initial_state,
+                output_final_state=True,
+                cu_seqlens=query_start_loc,
+                chunk_size=chunk_size,
+                layout="BSND",
+                safe_gate=False,
+                use_gate_in_kernel=False,
+                state_v_first=True,
+                output_h=return_intermediate_states,
+            )
+            out, final_state, chunk_states = outputs[0], outputs[1], outputs[10]
         valid_positions = valid_state_mask.nonzero(as_tuple=False).flatten()
         ssm_states.index_copy_(
             0,
@@ -122,6 +202,10 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             )
         )
         self.kernel_dispatcher.extend_kernel = _AscendKDAExtendKernel()
+
+    def init_forward_metadata(self, forward_batch: ForwardBatch):
+        self.kernel_dispatcher.extend_kernel.plans.clear()
+        super().init_forward_metadata(forward_batch)
 
     def _get_conv_weights_t(
         self, layer: RadixLinearAttention, dtype: torch.dtype
@@ -276,9 +360,15 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
         v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
-        g, beta, extend_A_log, extend_dt_bias = self._prepare_extend_gate_inputs(
-            layer, a, b
+        plan = self.kernel_dispatcher.extend_kernel.flash_plan(
+            q, k, v, layer, forward_batch, self.forward_metadata
         )
+        if plan is not None:
+            g, beta, extend_A_log, extend_dt_bias = a, b, layer.A_log, layer.dt_bias
+        else:
+            g, beta, extend_A_log, extend_dt_bias = self._prepare_extend_gate_inputs(
+                layer, a, b
+            )
         track_ssm = self.forward_metadata.has_mamba_track_mask
 
         core_attn_out = self.kernel_dispatcher.extend(
@@ -290,6 +380,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
+            flash_plan=plan,
             A_log=extend_A_log,
             dt_bias=extend_dt_bias,
             lower_bound=layer.lower_bound,
