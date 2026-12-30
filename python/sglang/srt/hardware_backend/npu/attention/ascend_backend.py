@@ -414,6 +414,9 @@ class AscendAttnBackend(AttentionBackend):
             speculative_step_id + 1, device="npu"
         )
         self.page_size = model_runner.page_size
+        self._is_dspark_target = (
+            not self.is_draft_worker and model_runner.spec_algorithm.is_dspark()
+        )
         self._init_dspark_ragged_verify(model_runner)
         self.model_dtype = model_runner.model_config.dtype
         self.kv_cache_dtype = model_runner.kv_cache_dtype
@@ -1552,6 +1555,14 @@ class AscendAttnBackend(AttentionBackend):
             metadata.seq_lens_cpu_list = seq_lens.cpu().int().tolist()
         if self.use_flash_mla or self.use_paged_mtp or self.use_quant_flash_attn:
             metadata.seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
+        elif (
+            forward_mode.is_target_verify()
+            and self._is_dspark_target
+            and not self.dense_mlp_dcp_target
+        ):
+            # DSA DCP target workers need to update their KV lengths in place
+            # before replay, so capture a mutable buffer.
+            metadata.seq_lens = torch.empty_like(seq_lens)
         else:
             metadata.seq_lens = seq_lens
         if self.dense_mla_dcp_target and forward_mode.is_target_verify():
